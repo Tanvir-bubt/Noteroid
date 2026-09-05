@@ -1,0 +1,3124 @@
+'use strict';
+
+
+/* ==========================================================================
+   API
+   ========================================================================== */
+
+const API = {
+    async request(path, options = {}) {
+        const response = await fetch(path, {
+            credentials: 'same-origin',
+            ...options,
+            headers: {
+                'Content-Type': 'application/json',
+                ...(options.headers || {}),
+            },
+        });
+
+        let data = null;
+
+        try {
+            data = await response.json();
+        } catch {
+            data = null;
+        }
+
+        if (!response.ok) {
+            const message =
+                data?.error ||
+                `Request failed with status ${response.status}.`;
+
+            const error = new Error(message);
+            error.status = response.status;
+            error.data = data;
+            throw error;
+        }
+
+        return data;
+    },
+
+    getCurrentUser() {
+        return this.request('/auth/me');
+    },
+
+    login(email, password) {
+        return this.request('/auth/login', {
+            method: 'POST',
+            body: JSON.stringify({
+                email,
+                password,
+            }),
+        });
+    },
+
+    register(username, email, password) {
+        return this.request('/auth/register', {
+            method: 'POST',
+            body: JSON.stringify({
+                username,
+                email,
+                password,
+            }),
+        });
+    },
+
+    logout() {
+        return this.request('/auth/logout', {
+            method: 'POST',
+            body: JSON.stringify({}),
+        });
+    },
+
+    getUserInfo() {
+        return this.request('/api/user_info');
+    },
+
+    getNote(url) {
+        return this.request(
+            `/api/notes/${encodeURIComponent(url)}`
+        );
+    },
+
+    saveNote(url, note) {
+        return this.request(
+            `/api/notes/${encodeURIComponent(url)}`,
+            {
+                method: 'POST',
+                body: JSON.stringify({
+                    title: note.title,
+                    content: note.content,
+                    pin: note.pin,
+                    tags: note.tags,
+                }),
+            }
+        );
+    },
+
+    deleteNote(url) {
+        return this.request(
+            `/api/notes/${encodeURIComponent(url)}`,
+            {
+                method: 'DELETE',
+            }
+        );
+    },
+
+    createShare(noteId, permission) {
+        return this.request('/api/shares', {
+            method: 'POST',
+            body: JSON.stringify({
+                note_id: noteId,
+                permission,
+            }),
+        });
+    },
+
+    getSharedNote(token) {
+        return this.request(
+            `/api/shares/${encodeURIComponent(token)}`
+        );
+    },
+
+    updateSharedNote(token, note) {
+        return this.request(
+            `/api/shares/${encodeURIComponent(token)}`,
+            {
+                method: 'POST',
+                body: JSON.stringify({
+                    title: note.title,
+                    content: note.content,
+                    pin: note.pin,
+                    tags: note.tags,
+                }),
+            }
+        );
+    },
+
+    revokeShare(token) {
+        return this.request(
+            `/api/shares/${encodeURIComponent(token)}`,
+            {
+                method: 'DELETE',
+            }
+        );
+    },
+
+    getNoteShares(noteId) {
+        return this.request(
+            `/api/notes/${encodeURIComponent(noteId)}/shares`
+        );
+    },
+};
+
+
+/* ==========================================================================
+   Local preferences
+   ========================================================================== */
+
+const STORAGE_KEYS = {
+    theme: 'noteroid_theme',
+    fontSize: 'noteroid_font_size',
+    settings: 'noteroid_settings',
+};
+
+
+function getStored(key, fallback = null) {
+    try {
+        const value = localStorage.getItem(key);
+
+        if (value === null) {
+            return fallback;
+        }
+
+        return value;
+    } catch {
+        return fallback;
+    }
+}
+
+
+function setStored(key, value) {
+    try {
+        localStorage.setItem(key, value);
+    } catch {
+        // Local storage is a preference only.
+    }
+}
+
+
+function getStoredSettings() {
+    try {
+        const value = localStorage.getItem(STORAGE_KEYS.settings);
+
+        if (!value) {
+            return {};
+        }
+
+        return JSON.parse(value) || {};
+    } catch {
+        return {};
+    }
+}
+
+
+function saveStoredSettings(settings) {
+    try {
+        localStorage.setItem(
+            STORAGE_KEYS.settings,
+            JSON.stringify(settings)
+        );
+    } catch {
+        // Local storage is a preference only.
+    }
+}
+
+
+/* ==========================================================================
+   State
+   ========================================================================== */
+
+const state = {
+    user: null,
+    guest: true,
+
+    notes: [],
+    currentNote: null,
+    currentUrl: null,
+
+    shareToken: null,
+    sharePermission: null,
+    sharedNote: false,
+
+    search: '',
+    activeTag: null,
+
+    theme: 'dark',
+    fontSize: '15px',
+    settings: {},
+
+    editorMode: 'edit',
+
+    saveTimer: null,
+    savePromise: null,
+    saveAgain: false,
+
+    revision: 0,
+    savedRevision: 0,
+    pendingChanges: 0,
+
+    lastContentLength: 0,
+
+    sidebarOpen: true,
+    settingsOpen: false,
+};
+
+
+/* ==========================================================================
+   DOM helpers
+   ========================================================================== */
+
+function $(id) {
+    return document.getElementById(id);
+}
+
+
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+}
+
+
+function showToast(message, type = 'info') {
+    const root = $('toastRoot');
+
+    if (!root) {
+        return;
+    }
+
+    const toast = document.createElement('div');
+
+    toast.className = `toast toast-${type}`;
+    toast.textContent = message;
+
+    root.appendChild(toast);
+
+    setTimeout(() => {
+        toast.classList.add('toast-hide');
+
+        setTimeout(() => {
+            toast.remove();
+        }, 250);
+    }, 3000);
+}
+
+
+function formatDate(value) {
+    if (!value) {
+        return '';
+    }
+
+    const date = new Date(value);
+
+    if (Number.isNaN(date.getTime())) {
+        return '';
+    }
+
+    return new Intl.DateTimeFormat(undefined, {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+    }).format(date);
+}
+
+
+function countWords(text) {
+    const value = String(text || '').trim();
+
+    if (!value) {
+        return 0;
+    }
+
+    return value.split(/\s+/).length;
+}
+
+
+function getCurrentPathUrl() {
+    const match = window.location.pathname.match(
+        /^\/notes\/([^/]+)$/
+    );
+
+    if (!match) {
+        return null;
+    }
+
+    return decodeURIComponent(match[1]);
+}
+
+
+function getShareTokenFromPath() {
+    const match = window.location.pathname.match(
+        /^\/share\/([^/]+)$/
+    );
+
+    if (!match) {
+        return null;
+    }
+
+    return decodeURIComponent(match[1]);
+}
+
+
+function navigateToNote(url) {
+    window.location.href = `/notes/${encodeURIComponent(url)}`;
+}
+
+
+/* ==========================================================================
+   Markdown
+   ========================================================================== */
+
+function escapeMarkdownText(value) {
+    return escapeHtml(value)
+        .replace(/`/g, '&#96;');
+}
+
+
+function sanitizeMarkdownUrl(url) {
+    const value = String(url || '').trim();
+
+    try {
+        const parsed = new URL(value);
+
+        if (
+            parsed.protocol !== 'http:' &&
+            parsed.protocol !== 'https:'
+        ) {
+            return null;
+        }
+
+        return escapeHtml(parsed.href);
+    } catch {
+        return null;
+    }
+}
+
+
+function renderInlineMarkdown(value) {
+    let text = escapeMarkdownText(value);
+
+    const placeholders = [];
+
+    function placeholder(html) {
+        const index = placeholders.length;
+
+        placeholders.push(html);
+
+        return `\u0000${index}\u0000`;
+    }
+
+    // Images are deliberately not supported.
+    // This keeps the renderer small and prevents unwanted external content.
+
+    // Inline code
+    text = text.replace(
+        /`([^`\n]+)`/g,
+        (_, code) => placeholder(
+            `<code>${code}</code>`
+        )
+    );
+
+    // Links
+    text = text.replace(
+        /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/gi,
+        (_, label, url) => {
+            const safeUrl = sanitizeMarkdownUrl(url);
+
+            if (!safeUrl) {
+                return label;
+            }
+
+            return placeholder(
+                `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${label}</a>`
+            );
+        }
+    );
+
+    // Bold
+    text = text.replace(
+        /\*\*(.+?)\*\*/g,
+        '<strong>$1</strong>'
+    );
+
+    text = text.replace(
+        /__(.+?)__/g,
+        '<strong>$1</strong>'
+    );
+
+    // Italic
+    text = text.replace(
+        /(?<!\*)\*([^*\n]+)\*(?!\*)/g,
+        '<em>$1</em>'
+    );
+
+    text = text.replace(
+        /(?<!_)_([^_\n]+)_(?!_)/g,
+        '<em>$1</em>'
+    );
+
+    text = text.replace(
+        /\u0000(\d+)\u0000/g,
+        (_, index) => placeholders[Number(index)]
+    );
+
+    return text;
+}
+
+
+function renderMarkdown(markdown) {
+    const source = String(markdown || '')
+        .replace(/\r\n/g, '\n')
+        .replace(/\r/g, '\n');
+
+    if (!source.trim()) {
+        return '<p class="markdown-empty">Nothing to preview.</p>';
+    }
+
+    const lines = source.split('\n');
+
+    const output = [];
+
+    let paragraph = [];
+    let listType = null;
+    let inCodeBlock = false;
+    let codeLines = [];
+    let blockquoteLines = [];
+
+
+    function flushParagraph() {
+        if (!paragraph.length) {
+            return;
+        }
+
+        const content = paragraph
+            .map(line => renderInlineMarkdown(line))
+            .join('<br>');
+
+        output.push(`<p>${content}</p>`);
+
+        paragraph = [];
+    }
+
+
+    function flushList() {
+        if (!listType) {
+            return;
+        }
+
+        const tag = listType === 'ordered' ? 'ol' : 'ul';
+
+        output.push(
+            `<${tag}>${listItems.join('')}</${tag}>`
+        );
+
+        listType = null;
+        listItems = [];
+    }
+
+
+    function flushBlockquote() {
+        if (!blockquoteLines.length) {
+            return;
+        }
+
+        const content = blockquoteLines
+            .map(line => renderInlineMarkdown(line))
+            .join('<br>');
+
+        output.push(`<blockquote>${content}</blockquote>`);
+
+        blockquoteLines = [];
+    }
+
+
+    let listItems = [];
+
+    for (const line of lines) {
+        const trimmed = line.trim();
+
+
+        /* Fenced code ----------------------------------------------------- */
+
+        if (trimmed.startsWith('```')) {
+            if (inCodeBlock) {
+                output.push(
+                    `<pre><code>${escapeHtml(
+                        codeLines.join('\n')
+                    )}</code></pre>`
+                );
+
+                codeLines = [];
+                inCodeBlock = false;
+            } else {
+                flushParagraph();
+                flushList();
+                flushBlockquote();
+
+                inCodeBlock = true;
+            }
+
+            continue;
+        }
+
+        if (inCodeBlock) {
+            codeLines.push(line);
+            continue;
+        }
+
+
+        /* Blank line ----------------------------------------------------- */
+
+        if (!trimmed) {
+            flushParagraph();
+            flushList();
+            flushBlockquote();
+
+            continue;
+        }
+
+
+        /* Blockquote ----------------------------------------------------- */
+
+        const quoteMatch = line.match(/^\s*>\s?(.*)$/);
+
+        if (quoteMatch) {
+            flushParagraph();
+            flushList();
+
+            blockquoteLines.push(quoteMatch[1]);
+
+            continue;
+        }
+
+        flushBlockquote();
+
+
+        /* Headings ------------------------------------------------------- */
+
+        const headingMatch = line.match(
+            /^\s*(#{1,3})\s+(.+?)\s*$/
+        );
+
+        if (headingMatch) {
+            flushParagraph();
+            flushList();
+
+            const level = headingMatch[1].length;
+
+            output.push(
+                `<h${level}>${renderInlineMarkdown(
+                    headingMatch[2]
+                )}</h${level}>`
+            );
+
+            continue;
+        }
+
+
+        /* Unordered list ------------------------------------------------- */
+
+        const unorderedMatch = line.match(
+            /^\s*[-*+]\s+(.+)$/
+        );
+
+        if (unorderedMatch) {
+            flushParagraph();
+
+            if (listType !== 'unordered') {
+                flushList();
+                listType = 'unordered';
+            }
+
+            listItems.push(
+                `<li>${renderInlineMarkdown(
+                    unorderedMatch[1]
+                )}</li>`
+            );
+
+            continue;
+        }
+
+
+        /* Ordered list --------------------------------------------------- */
+
+        const orderedMatch = line.match(
+            /^\s*\d+\.\s+(.+)$/
+        );
+
+        if (orderedMatch) {
+            flushParagraph();
+
+            if (listType !== 'ordered') {
+                flushList();
+                listType = 'ordered';
+            }
+
+            listItems.push(
+                `<li>${renderInlineMarkdown(
+                    orderedMatch[1]
+                )}</li>`
+            );
+
+            continue;
+        }
+
+
+        /* Normal paragraph ----------------------------------------------- */
+
+        flushList();
+
+        paragraph.push(line);
+    }
+
+
+    if (inCodeBlock) {
+        output.push(
+            `<pre><code>${escapeHtml(
+                codeLines.join('\n')
+            )}</code></pre>`
+        );
+    }
+
+    flushParagraph();
+    flushList();
+    flushBlockquote();
+
+    return output.join('\n');
+}
+
+
+/* ==========================================================================
+   Note state
+   ========================================================================== */
+
+function blankNote(url) {
+    return {
+        id: null,
+        url,
+        title: 'Untitled note',
+        content: '',
+        pin: false,
+        tags: [],
+        created_at: null,
+        updated_at: null,
+    };
+}
+
+
+function normalizeNote(note, url = null) {
+    if (!note) {
+        return blankNote(url);
+    }
+
+    return {
+        id: note.id ?? null,
+        url: note.url ?? url,
+        title: note.title ?? 'Untitled note',
+        content: note.content ?? '',
+        pin: Boolean(note.pin),
+        tags: Array.isArray(note.tags)
+            ? note.tags
+            : [],
+        created_at: note.created_at ?? null,
+        updated_at: note.updated_at ?? null,
+    };
+}
+
+
+function setCurrentNote(note, url = null) {
+    state.currentNote = normalizeNote(
+        note,
+        url || state.currentUrl
+    );
+
+    state.lastContentLength =
+        state.currentNote.content.length;
+
+    state.pendingChanges = 0;
+
+    state.revision = 0;
+    state.savedRevision = 0;
+}
+
+
+/* ==========================================================================
+   Font / theme
+   ========================================================================== */
+
+function applyTheme(theme) {
+    state.theme = theme === 'light'
+        ? 'light'
+        : 'dark';
+
+    document.documentElement.dataset.theme =
+        state.theme;
+
+    setStored(
+        STORAGE_KEYS.theme,
+        state.theme
+    );
+
+    const button = $('themeToggle');
+
+    if (button) {
+        button.textContent =
+            state.theme === 'dark' ? '☾' : '☀';
+    }
+}
+
+
+function normalizeFontSize(value) {
+    const numeric = Number.parseInt(
+        String(value).replace('px', ''),
+        10
+    );
+
+    if (!Number.isFinite(numeric)) {
+        return 15;
+    }
+
+    return Math.min(
+        Math.max(numeric, 11),
+        28
+    );
+}
+
+
+function applyFontSize(value) {
+    const numeric = normalizeFontSize(value);
+
+    state.fontSize = `${numeric}px`;
+
+    document.documentElement.style.setProperty(
+        '--font-size',
+        state.fontSize
+    );
+
+    setStored(
+        STORAGE_KEYS.fontSize,
+        state.fontSize
+    );
+
+    document.querySelectorAll(
+        '.note-textarea, .markdown-preview'
+    ).forEach(element => {
+        element.style.fontSize = state.fontSize;
+    });
+}
+
+
+function increaseFontSize() {
+    applyFontSize(
+        `${normalizeFontSize(state.fontSize) + 1}px`
+    );
+
+    renderCurrentEditor();
+}
+
+
+function decreaseFontSize() {
+    applyFontSize(
+        `${normalizeFontSize(state.fontSize) - 1}px`
+    );
+
+    renderCurrentEditor();
+}
+
+
+function loadPreferences() {
+    const theme = getStored(
+        STORAGE_KEYS.theme,
+        'dark'
+    );
+
+    const fontSize = getStored(
+        STORAGE_KEYS.fontSize,
+        '15px'
+    );
+
+    state.settings = getStoredSettings();
+
+    applyTheme(theme);
+    applyFontSize(fontSize);
+}
+
+
+/* ==========================================================================
+   Sidebar
+   ========================================================================== */
+
+function getFilteredNotes() {
+    let notes = [...state.notes];
+
+    if (state.search.trim()) {
+        const query = state.search
+            .trim()
+            .toLowerCase();
+
+        notes = notes.filter(note => {
+            const title = String(
+                note.title || ''
+            ).toLowerCase();
+
+            const url = String(
+                note.url || ''
+            ).toLowerCase();
+
+            const tags = Array.isArray(note.tags)
+                ? note.tags.join(' ').toLowerCase()
+                : '';
+
+            return (
+                title.includes(query) ||
+                url.includes(query) ||
+                tags.includes(query)
+            );
+        });
+    }
+
+    if (state.activeTag) {
+        notes = notes.filter(note =>
+            Array.isArray(note.tags) &&
+            note.tags.includes(state.activeTag)
+        );
+    }
+
+    return notes;
+}
+
+
+function renderTagFilters() {
+    const root = $('tagFilters');
+
+    if (!root) {
+        return;
+    }
+
+    const tags = new Set();
+
+    state.notes.forEach(note => {
+        if (!Array.isArray(note.tags)) {
+            return;
+        }
+
+        note.tags.forEach(tag => {
+            if (tag) {
+                tags.add(tag);
+            }
+        });
+    });
+
+    if (!tags.size) {
+        root.innerHTML = '';
+        return;
+    }
+
+    const sortedTags = [...tags].sort(
+        (a, b) => a.localeCompare(b)
+    );
+
+    root.innerHTML = `
+        <div class="tag-filter-label">Tags</div>
+        <div class="tag-filter-list">
+            ${sortedTags.map(tag => `
+                <button
+                    class="tag-filter-btn ${
+                        state.activeTag === tag
+                            ? 'active'
+                            : ''
+                    }"
+                    data-tag="${escapeHtml(tag)}"
+                    type="button"
+                >
+                    #${escapeHtml(tag)}
+                </button>
+            `).join('')}
+        </div>
+    `;
+}
+
+
+function renderSidebar() {
+    const root = $('sidebarContent');
+
+    if (!root) {
+        return;
+    }
+
+    renderTagFilters();
+
+    const notes = getFilteredNotes();
+
+    if (!notes.length) {
+        root.innerHTML = `
+            <div class="sidebar-empty">
+                ${
+                    state.search || state.activeTag
+                        ? 'No matching notes.'
+                        : 'No notes yet.'
+                }
+            </div>
+        `;
+
+        return;
+    }
+
+    const pinned = notes.filter(note => note.pin);
+    const regular = notes.filter(note => !note.pin);
+
+    function renderNote(note) {
+        const active =
+            state.currentUrl === note.url;
+
+        const title =
+            note.title?.trim() ||
+            'Untitled note';
+
+        return `
+            <div
+                class="note-row ${
+                    active ? 'active' : ''
+                }"
+                data-note-url="${escapeHtml(note.url)}"
+                role="button"
+                tabindex="0"
+            >
+                <div class="note-row-main">
+                    <div class="note-row-title">
+                        ${escapeHtml(title)}
+                    </div>
+
+                    <div class="note-row-preview">
+                        ${escapeHtml(note.url)}
+                    </div>
+                </div>
+
+                ${
+                    note.pin
+                        ? '<span class="note-pin">📌</span>'
+                        : ''
+                }
+            </div>
+        `;
+    }
+
+    let html = '';
+
+    if (pinned.length) {
+        html += `
+            <div class="notes-section-title">
+                Pinned
+            </div>
+        `;
+
+        html += pinned
+            .map(renderNote)
+            .join('');
+    }
+
+    if (regular.length) {
+        html += `
+            <div class="notes-section-title">
+                Notes
+            </div>
+        `;
+
+        html += regular
+            .map(renderNote)
+            .join('');
+    }
+
+    root.innerHTML = html;
+}
+
+
+async function refreshSidebar() {
+    try {
+        const data = await API.getUserInfo();
+
+        state.notes = Array.isArray(data.notes)
+            ? data.notes.map(note => ({
+                title: note.title ?? '',
+                url: note.url,
+                pin: Boolean(note.pin),
+                tags: Array.isArray(note.tags)
+                    ? note.tags
+                    : [],
+                updated_at:
+                    note.updated_at ?? null,
+            }))
+            : [];
+
+        renderSidebar();
+    } catch (error) {
+        console.error(
+            'Unable to load sidebar:',
+            error
+        );
+
+        showToast(
+            error.message ||
+            'Unable to load notes.',
+            'error'
+        );
+    }
+}
+
+
+/* ==========================================================================
+   Editor
+   ========================================================================== */
+
+function editorHtml() {
+    const note = state.currentNote;
+
+    if (!note) {
+        return `
+            <div class="editor-loading">
+                Loading...
+            </div>
+        `;
+    }
+
+    const isReadOnly =
+        state.sharedNote &&
+        state.sharePermission &&
+        !state.sharePermission.includes('w');
+
+    const readOnly =
+        isReadOnly ? 'readonly' : '';
+
+    return `
+        <section class="editor-view">
+
+            ${
+                state.sharedNote
+                    ? `
+                        <div class="shared-banner">
+                            <span>
+                                Shared note
+                                ${
+                                    isReadOnly
+                                        ? '(read only)'
+                                        : '(can edit)'
+                                }
+                            </span>
+                        </div>
+                    `
+                    : ''
+            }
+
+            <div class="editor-header">
+
+                <input
+                    id="noteTitle"
+                    class="title-input"
+                    type="text"
+                    value="${escapeHtml(note.title)}"
+                    maxlength="255"
+                    placeholder="Untitled note"
+                    ${readOnly}
+                >
+
+                <div class="editor-toolbar">
+
+                    <div class="editor-toolbar-left">
+
+                        <button
+                            class="editor-action-btn ${
+                                note.pin ? 'active' : ''
+                            }"
+                            data-action="toggle-pin"
+                            type="button"
+                            title="${
+                                note.pin
+                                    ? 'Unpin note'
+                                    : 'Pin note'
+                            }"
+                            ${isReadOnly ? 'disabled' : ''}
+                        >
+                            📌
+                        </button>
+
+                        <button
+                            class="editor-action-btn"
+                            data-action="decrease-font"
+                            type="button"
+                            title="Decrease font size"
+                        >
+                            A−
+                        </button>
+
+                        <button
+                            class="editor-action-btn"
+                            data-action="increase-font"
+                            type="button"
+                            title="Increase font size"
+                        >
+                            A+
+                        </button>
+
+                        ${
+                            !state.sharedNote
+                                ? `
+                                    <button
+                                        class="editor-action-btn"
+                                        data-action="share"
+                                        type="button"
+                                    >
+                                        Share
+                                    </button>
+                                `
+                                : ''
+                        }
+
+                        <button
+                            class="editor-action-btn"
+                            data-action="export"
+                            type="button"
+                        >
+                            Export
+                        </button>
+
+                    </div>
+
+                    <div class="editor-toolbar-right">
+
+                        <div class="editor-mode-toggle">
+                            <button
+                                class="editor-mode-btn ${
+                                    state.editorMode === 'edit'
+                                        ? 'active'
+                                        : ''
+                                }"
+                                data-action="edit-mode"
+                                type="button"
+                                ${
+                                    isReadOnly
+                                        ? 'disabled'
+                                        : ''
+                                }
+                            >
+                                Edit
+                            </button>
+
+                            <button
+                                class="editor-mode-btn ${
+                                    state.editorMode === 'preview'
+                                        ? 'active'
+                                        : ''
+                                }"
+                                data-action="preview-mode"
+                                type="button"
+                            >
+                                Preview
+                            </button>
+                        </div>
+
+                    </div>
+                </div>
+            </div>
+
+
+            <div class="editor-content">
+
+                <textarea
+                    id="noteContent"
+                    class="note-textarea ${
+                        state.editorMode === 'preview'
+                            ? 'hidden'
+                            : ''
+                    }"
+                    placeholder="Start writing..."
+                    ${readOnly}
+                >${escapeHtml(note.content)}</textarea>
+
+                <div
+                    id="markdownPreview"
+                    class="markdown-preview ${
+                        state.editorMode === 'edit'
+                            ? 'hidden'
+                            : ''
+                    }"
+                >
+                    ${renderMarkdown(note.content)}
+                </div>
+
+            </div>
+
+
+            <div class="editor-footer">
+
+                <div class="editor-meta">
+
+                    <span id="wordCount">
+                        ${countWords(note.content)} words
+                    </span>
+
+                    <span id="charCount">
+                        ${note.content.length} characters
+                    </span>
+
+                    <span id="saveStatus">
+                        ${
+                            state.savedRevision ===
+                            state.revision
+                                ? 'Saved ✓'
+                                : 'Not saved'
+                        }
+                    </span>
+
+                </div>
+
+                <div class="editor-footer-actions">
+
+                    ${
+                        !state.sharedNote
+                            ? `
+                                <button
+                                    class="danger-btn"
+                                    data-action="delete-note"
+                                    type="button"
+                                >
+                                    Delete
+                                </button>
+                            `
+                            : ''
+                    }
+
+                </div>
+
+            </div>
+
+            ${
+                note.tags.length
+                    ? `
+                        <div class="note-tags">
+                            ${note.tags.map(tag => `
+                                <span class="note-tag">
+                                    #${escapeHtml(tag)}
+                                </span>
+                            `).join('')}
+                        </div>
+                    `
+                    : ''
+            }
+
+        </section>
+    `;
+}
+
+
+function renderEditor() {
+    const root = $('viewContainer');
+
+    if (!root) {
+        return;
+    }
+
+    root.innerHTML = editorHtml();
+
+    applyFontSize(state.fontSize);
+
+    const textarea = $('noteContent');
+
+    if (textarea) {
+        textarea.focus();
+
+        textarea.setSelectionRange(
+            textarea.value.length,
+            textarea.value.length
+        );
+    }
+
+    updateSaveStatus();
+}
+
+
+function renderCurrentEditor() {
+    const root = $('viewContainer');
+
+    if (!root || !state.currentNote) {
+        return;
+    }
+
+    root.innerHTML = editorHtml();
+
+    applyFontSize(state.fontSize);
+
+    updateSaveStatus();
+}
+
+
+function updateEditorStats() {
+    if (!state.currentNote) {
+        return;
+    }
+
+    const content = state.currentNote.content;
+
+    const words = $('wordCount');
+    const chars = $('charCount');
+    const preview = $('markdownPreview');
+
+    if (words) {
+        words.textContent =
+            `${countWords(content)} words`;
+    }
+
+    if (chars) {
+        chars.textContent =
+            `${content.length} characters`;
+    }
+
+    if (preview) {
+        preview.innerHTML =
+            renderMarkdown(content);
+    }
+}
+
+
+function updateSaveStatus(status = null) {
+    const element = $('saveStatus');
+
+    if (!element) {
+        return;
+    }
+
+    if (status) {
+        element.textContent = status;
+        return;
+    }
+
+    if (state.savePromise) {
+        element.textContent = 'Saving…';
+        return;
+    }
+
+    if (
+        state.savedRevision === state.revision &&
+        state.currentNote?.id
+    ) {
+        element.textContent = 'Saved ✓';
+        return;
+    }
+
+    if (state.currentNote?.id === null) {
+        element.textContent = 'Not saved';
+        return;
+    }
+
+    element.textContent = 'Not saved';
+}
+
+
+/* ==========================================================================
+   Autosave
+   ========================================================================== */
+
+function scheduleIdleSave() {
+    clearTimeout(state.saveTimer);
+
+    state.saveTimer = setTimeout(() => {
+        saveCurrentNote();
+    }, 1000);
+}
+
+
+function registerChange(amount = 1) {
+    if (!state.currentNote) {
+        return;
+    }
+
+    state.revision += 1;
+
+    state.pendingChanges += Math.max(
+        1,
+        amount
+    );
+
+    updateSaveStatus('Not saved');
+
+    if (state.pendingChanges >= 100) {
+        saveCurrentNote();
+        return;
+    }
+
+    scheduleIdleSave();
+}
+
+
+function calculateChangeAmount(event, previousLength, newLength) {
+    if (
+        event &&
+        typeof event.data === 'string' &&
+        event.data.length > 0
+    ) {
+        return event.data.length;
+    }
+
+    const inputType = event?.inputType || '';
+
+    if (inputType.startsWith('delete')) {
+        return Math.max(
+            1,
+            Math.abs(newLength - previousLength)
+        );
+    }
+
+    return Math.max(
+        1,
+        Math.abs(newLength - previousLength)
+    );
+}
+
+
+async function saveCurrentNote() {
+    if (!state.currentNote) {
+        return;
+    }
+
+    if (state.savePromise) {
+        state.saveAgain = true;
+        return;
+    }
+
+    clearTimeout(state.saveTimer);
+
+    const noteToSave = {
+        ...state.currentNote,
+        tags: [...state.currentNote.tags],
+    };
+
+    const revisionAtSave = state.revision;
+
+    updateSaveStatus('Saving…');
+
+    const saveFunction = state.sharedNote
+        ? API.updateSharedNote.bind(
+            null,
+            state.shareToken
+        )
+        : API.saveNote.bind(
+            null,
+            state.currentUrl
+        );
+
+    state.savePromise = saveFunction(noteToSave)
+        .then(data => {
+            const savedNote = data?.note;
+
+            if (savedNote) {
+                state.currentNote =
+                    normalizeNote(
+                        savedNote,
+                        state.currentUrl
+                    );
+            }
+
+            if (
+                state.revision === revisionAtSave
+            ) {
+                state.savedRevision =
+                    revisionAtSave;
+
+                state.pendingChanges = 0;
+
+                state.lastContentLength =
+                    state.currentNote.content.length;
+
+                updateSaveStatus('Saved ✓');
+
+                if (!state.sharedNote) {
+                    refreshSidebar();
+                }
+            } else {
+                updateSaveStatus('Not saved');
+
+                scheduleIdleSave();
+            }
+        })
+        .catch(error => {
+            console.error(
+                'Unable to save note:',
+                error
+            );
+
+            updateSaveStatus('Save failed');
+
+            showToast(
+                error.message ||
+                'Unable to save note.',
+                'error'
+            );
+
+            scheduleIdleSave();
+        })
+        .finally(() => {
+            state.savePromise = null;
+
+            if (state.saveAgain) {
+                state.saveAgain = false;
+
+                if (
+                    state.revision !==
+                    state.savedRevision
+                ) {
+                    scheduleIdleSave();
+                }
+            }
+        });
+
+    await state.savePromise;
+}
+
+
+/* ==========================================================================
+   Title / tags / note actions
+   ========================================================================== */
+
+function updateTitle(value) {
+    if (!state.currentNote) {
+        return;
+    }
+
+    state.currentNote.title = value;
+
+    registerChange(
+        Math.max(1, value.length)
+    );
+}
+
+
+function togglePin() {
+    if (!state.currentNote) {
+        return;
+    }
+
+    state.currentNote.pin =
+        !state.currentNote.pin;
+
+    registerChange(1);
+
+    renderCurrentEditor();
+}
+
+
+function getTagsFromInput() {
+    if (!state.currentNote) {
+        return [];
+    }
+
+    return Array.isArray(state.currentNote.tags)
+        ? state.currentNote.tags
+        : [];
+}
+
+
+function setEditorMode(mode) {
+    if (
+        mode !== 'edit' &&
+        mode !== 'preview'
+    ) {
+        return;
+    }
+
+    state.editorMode = mode;
+
+    renderCurrentEditor();
+}
+
+
+function exportNote() {
+    if (!state.currentNote) {
+        return;
+    }
+
+    const note = state.currentNote;
+
+    const content = [
+        `# ${note.title || 'Untitled note'}`,
+        '',
+        note.content || '',
+    ].join('\n');
+
+    const blob = new Blob(
+        [content],
+        {
+            type: 'text/markdown;charset=utf-8',
+        }
+    );
+
+    const url = URL.createObjectURL(blob);
+
+    const anchor = document.createElement('a');
+
+    anchor.href = url;
+    anchor.download =
+        `${note.title || 'note'}.md`;
+
+    document.body.appendChild(anchor);
+
+    anchor.click();
+
+    anchor.remove();
+
+    URL.revokeObjectURL(url);
+}
+
+
+async function deleteCurrentNote() {
+    if (!state.currentNote || state.sharedNote) {
+        return;
+    }
+
+    const confirmed = window.confirm(
+        'Delete this note? This cannot be undone.'
+    );
+
+    if (!confirmed) {
+        return;
+    }
+
+    clearTimeout(state.saveTimer);
+
+    try {
+        await API.deleteNote(
+            state.currentUrl
+        );
+
+        showToast(
+            'Note deleted.',
+            'success'
+        );
+
+        await refreshSidebar();
+
+        const nextNote =
+            state.notes[0];
+
+        if (nextNote) {
+            navigateToNote(nextNote.url);
+        } else {
+            createNewNote();
+        }
+    } catch (error) {
+        showToast(
+            error.message ||
+            'Unable to delete note.',
+            'error'
+        );
+    }
+}
+
+
+function generateNoteUrl(length = 8) {
+    const alphabet =
+        'ABCDEFGHIJKLMNOPQRSTUVWXYZ' +
+        'abcdefghijklmnopqrstuvwxyz' +
+        '0123456789';
+
+    const values =
+        new Uint32Array(length);
+
+    crypto.getRandomValues(values);
+
+    let result = '';
+
+    for (let i = 0; i < length; i++) {
+        result += alphabet[
+            values[i] % alphabet.length
+        ];
+    }
+
+    return result;
+}
+
+
+function createNewNote() {
+    navigateToNote(
+        generateNoteUrl()
+    );
+}
+
+
+/* ==========================================================================
+   Sharing
+   ========================================================================== */
+
+function showShareModal() {
+    if (
+        !state.currentNote ||
+        !state.currentNote.id
+    ) {
+        showToast(
+            'Save the note before sharing it.',
+            'error'
+        );
+
+        return;
+    }
+
+    const root = $('modalRoot');
+
+    if (!root) {
+        return;
+    }
+
+    root.innerHTML = `
+        <div class="modal-overlay">
+            <div class="modal">
+
+                <div class="modal-header">
+                    <h2>Share note</h2>
+
+                    <button
+                        class="modal-close"
+                        data-action="close-modal"
+                        type="button"
+                    >
+                        ×
+                    </button>
+                </div>
+
+                <div class="modal-body">
+
+                    <label class="form-label">
+                        Permission
+                    </label>
+
+                    <select
+                        id="sharePermission"
+                        class="form-input"
+                    >
+                        <option value="r">
+                            Read only
+                        </option>
+
+                        <option value="rw">
+                            Read & write
+                        </option>
+                    </select>
+
+                    <div
+                        id="shareResult"
+                        class="share-result hidden"
+                    ></div>
+
+                </div>
+
+                <div class="modal-footer">
+
+                    <button
+                        class="secondary-btn"
+                        data-action="close-modal"
+                        type="button"
+                    >
+                        Cancel
+                    </button>
+
+                    <button
+                        class="primary-btn"
+                        data-action="create-share"
+                        type="button"
+                    >
+                        Create share link
+                    </button>
+
+                </div>
+
+            </div>
+        </div>
+    `;
+}
+
+
+async function createShare() {
+    if (
+        !state.currentNote ||
+        !state.currentNote.id
+    ) {
+        return;
+    }
+
+    const select =
+        $('sharePermission');
+
+    const permission =
+        select?.value === 'rw'
+            ? ['r', 'w']
+            : ['r'];
+
+    try {
+        const data =
+            await API.createShare(
+                state.currentNote.id,
+                permission
+            );
+
+        const token =
+            data?.share?.token;
+
+        if (!token) {
+            throw new Error(
+                'The server did not return a share token.'
+            );
+        }
+
+        const shareUrl =
+            `${window.location.origin}/share/${encodeURIComponent(token)}`;
+
+        const result =
+            $('shareResult');
+
+        if (result) {
+            result.classList.remove('hidden');
+
+            result.innerHTML = `
+                <label class="form-label">
+                    Share link
+                </label>
+
+                <div class="share-link-row">
+                    <input
+                        class="form-input"
+                        type="text"
+                        readonly
+                        value="${escapeHtml(shareUrl)}"
+                    >
+
+                    <button
+                        class="secondary-btn"
+                        data-action="copy-share"
+                        type="button"
+                    >
+                        Copy
+                    </button>
+                </div>
+            `;
+        }
+
+        showToast(
+            'Share link created.',
+            'success'
+        );
+    } catch (error) {
+        showToast(
+            error.message ||
+            'Unable to create share link.',
+            'error'
+        );
+    }
+}
+
+
+async function copyShareLink() {
+    const result =
+        $('shareResult');
+
+    const input =
+        result?.querySelector('input');
+
+    if (!input) {
+        return;
+    }
+
+    try {
+        await navigator.clipboard.writeText(
+            input.value
+        );
+
+        showToast(
+            'Share link copied.',
+            'success'
+        );
+    } catch {
+        input.select();
+        document.execCommand('copy');
+
+        showToast(
+            'Share link copied.',
+            'success'
+        );
+    }
+}
+
+
+/* ==========================================================================
+   Authentication
+   ========================================================================== */
+
+function renderAccountMini() {
+    const root = $('accountMini');
+
+    if (!root) {
+        return;
+    }
+
+    if (state.guest || !state.user) {
+        root.innerHTML = `
+            <div class="account-mini-name">
+                Guest
+            </div>
+
+            <div class="account-mini-role">
+                Temporary workspace
+            </div>
+        `;
+
+        return;
+    }
+
+    const username =
+        state.user.username ||
+        state.user.name ||
+        state.user.email ||
+        'User';
+
+    const email =
+        state.user.email || '';
+
+    root.innerHTML = `
+        <div class="account-mini-name">
+            ${escapeHtml(username)}
+        </div>
+
+        <div class="account-mini-role">
+            ${escapeHtml(email)}
+        </div>
+    `;
+}
+
+
+function renderAuthModal() {
+    const root = $('modalRoot');
+
+    if (!root) {
+        return;
+    }
+
+    root.innerHTML = `
+        <div class="modal-overlay">
+            <div class="modal auth-modal">
+
+                <div class="modal-header">
+
+                    <h2>Account</h2>
+
+                    <button
+                        class="modal-close"
+                        data-action="close-modal"
+                        type="button"
+                    >
+                        ×
+                    </button>
+
+                </div>
+
+                <div class="modal-body">
+
+                    <div class="auth-tabs">
+
+                        <button
+                            class="auth-tab active"
+                            data-action="auth-login-tab"
+                            type="button"
+                        >
+                            Login
+                        </button>
+
+                        <button
+                            class="auth-tab"
+                            data-action="auth-register-tab"
+                            type="button"
+                        >
+                            Register
+                        </button>
+
+                    </div>
+
+                    <div id="authFormContainer">
+                        ${loginFormHtml()}
+                    </div>
+
+                </div>
+
+            </div>
+        </div>
+    `;
+}
+
+
+function loginFormHtml() {
+    return `
+        <form id="loginForm" class="auth-form">
+
+            <label class="form-label">
+                Email
+            </label>
+
+            <input
+                id="loginEmail"
+                class="form-input"
+                type="email"
+                autocomplete="email"
+                required
+            >
+
+            <label class="form-label">
+                Password
+            </label>
+
+            <input
+                id="loginPassword"
+                class="form-input"
+                type="password"
+                autocomplete="current-password"
+                required
+            >
+
+            <button
+                class="primary-btn full-btn"
+                type="submit"
+            >
+                Sign in
+            </button>
+
+        </form>
+    `;
+}
+
+
+function registerFormHtml() {
+    return `
+        <form id="registerForm" class="auth-form">
+
+            <label class="form-label">
+                Username
+            </label>
+
+            <input
+                id="registerUsername"
+                class="form-input"
+                type="text"
+                autocomplete="username"
+                required
+            >
+
+            <label class="form-label">
+                Email
+            </label>
+
+            <input
+                id="registerEmail"
+                class="form-input"
+                type="email"
+                autocomplete="email"
+                required
+            >
+
+            <label class="form-label">
+                Password
+            </label>
+
+            <input
+                id="registerPassword"
+                class="form-input"
+                type="password"
+                autocomplete="new-password"
+                required
+            >
+
+            <button
+                class="primary-btn full-btn"
+                type="submit"
+            >
+                Create account
+            </button>
+
+        </form>
+    `;
+}
+
+
+function showLoginTab() {
+    const container =
+        $('authFormContainer');
+
+    if (container) {
+        container.innerHTML =
+            loginFormHtml();
+    }
+
+    updateAuthTabs('login');
+}
+
+
+function showRegisterTab() {
+    const container =
+        $('authFormContainer');
+
+    if (container) {
+        container.innerHTML =
+            registerFormHtml();
+    }
+
+    updateAuthTabs('register');
+}
+
+
+function updateAuthTabs(active) {
+    document.querySelectorAll(
+        '.auth-tab'
+    ).forEach(tab => {
+        tab.classList.remove('active');
+    });
+
+    const tabs =
+        document.querySelectorAll(
+            '.auth-tab'
+        );
+
+    if (active === 'login') {
+        tabs[0]?.classList.add('active');
+    } else {
+        tabs[1]?.classList.add('active');
+    }
+}
+
+
+async function handleLogin(event) {
+    event.preventDefault();
+
+    const email =
+        $('loginEmail')?.value.trim();
+
+    const password =
+        $('loginPassword')?.value;
+
+    if (!email || !password) {
+        return;
+    }
+
+    try {
+        const data =
+            await API.login(
+                email,
+                password
+            );
+
+        state.user =
+            data.user || null;
+
+        state.guest = false;
+
+        closeModal();
+
+        renderAccountMini();
+
+        showToast(
+            'Logged in successfully.',
+            'success'
+        );
+
+        await refreshSidebar();
+
+        await loadCurrentRoute();
+    } catch (error) {
+        showToast(
+            error.message ||
+            'Unable to log in.',
+            'error'
+        );
+    }
+}
+
+
+async function handleRegister(event) {
+    event.preventDefault();
+
+    const username =
+        $('registerUsername')?.value.trim();
+
+    const email =
+        $('registerEmail')?.value.trim();
+
+    const password =
+        $('registerPassword')?.value;
+
+    if (
+        !username ||
+        !email ||
+        !password
+    ) {
+        return;
+    }
+
+    try {
+        const data =
+            await API.register(
+                username,
+                email,
+                password
+            );
+
+        state.user =
+            data.user || null;
+
+        state.guest = false;
+
+        closeModal();
+
+        renderAccountMini();
+
+        showToast(
+            'Account created successfully.',
+            'success'
+        );
+
+        await refreshSidebar();
+
+        await loadCurrentRoute();
+    } catch (error) {
+        showToast(
+            error.message ||
+            'Unable to register.',
+            'error'
+        );
+    }
+}
+
+
+async function handleLogout() {
+    try {
+        await API.logout();
+
+        state.user = null;
+        state.guest = true;
+
+        showToast(
+            'Logged out.',
+            'success'
+        );
+
+        renderAccountMini();
+
+        await refreshSidebar();
+
+        await loadCurrentRoute();
+    } catch (error) {
+        showToast(
+            error.message ||
+            'Unable to log out.',
+            'error'
+        );
+    }
+}
+
+
+/* ==========================================================================
+   Settings
+   ========================================================================== */
+
+function renderSettings() {
+    const root = $('viewContainer');
+
+    if (!root) {
+        return;
+    }
+
+    const currentSize =
+        normalizeFontSize(
+            state.fontSize
+        );
+
+    root.innerHTML = `
+        <section class="settings-view">
+
+            <div class="settings-header">
+                <h1>Settings</h1>
+                <p>
+                    Customize your NoteRoid workspace.
+                </p>
+            </div>
+
+            <div class="settings-card">
+
+                <h2>Appearance</h2>
+
+                <div class="settings-row">
+
+                    <div>
+                        <strong>Theme</strong>
+                        <p>
+                            Choose between dark and light mode.
+                        </p>
+                    </div>
+
+                    <button
+                        class="secondary-btn"
+                        data-action="toggle-theme"
+                        type="button"
+                    >
+                        ${
+                            state.theme === 'dark'
+                                ? 'Dark'
+                                : 'Light'
+                        }
+                    </button>
+
+                </div>
+
+                <div class="settings-row">
+
+                    <div>
+                        <strong>Editor font size</strong>
+                        <p>
+                            Current size:
+                            ${currentSize}px
+                        </p>
+                    </div>
+
+                    <div class="settings-inline-actions">
+
+                        <button
+                            class="secondary-btn"
+                            data-action="decrease-font"
+                            type="button"
+                        >
+                            A−
+                        </button>
+
+                        <button
+                            class="secondary-btn"
+                            data-action="increase-font"
+                            type="button"
+                        >
+                            A+
+                        </button>
+
+                    </div>
+
+                </div>
+
+            </div>
+
+
+            <div class="settings-card">
+
+                <h2>Account</h2>
+
+                ${
+                    state.guest
+                        ? `
+                            <p>
+                                You are currently using
+                                NoteRoid as a guest.
+                            </p>
+
+                            <button
+                                class="primary-btn"
+                                data-action="open-auth"
+                                type="button"
+                            >
+                                Sign in
+                            </button>
+                        `
+                        : `
+                            <p>
+                                Signed in as
+                                <strong>
+                                    ${escapeHtml(
+                                        state.user?.email ||
+                                        state.user?.username ||
+                                        'User'
+                                    )}
+                                </strong>
+                            </p>
+
+                            <button
+                                class="danger-btn"
+                                data-action="logout"
+                                type="button"
+                            >
+                                Log out
+                            </button>
+                        `
+                }
+
+            </div>
+
+        </section>
+    `;
+}
+
+
+/* ==========================================================================
+   Modal
+   ========================================================================== */
+
+function closeModal() {
+    const root = $('modalRoot');
+
+    if (root) {
+        root.innerHTML = '';
+    }
+}
+
+
+/* ==========================================================================
+   Route loading
+   ========================================================================== */
+
+async function loadNormalNote(url) {
+    try {
+        const data =
+            await API.getNote(url);
+
+        if (data.exists && data.note) {
+            setCurrentNote(
+                data.note,
+                url
+            );
+        } else {
+            setCurrentNote(
+                null,
+                url
+            );
+        }
+
+        state.sharedNote = false;
+        state.shareToken = null;
+        state.sharePermission = null;
+        state.editorMode = 'edit';
+
+        renderEditor();
+    } catch (error) {
+        console.error(
+            'Unable to load note:',
+            error
+        );
+
+        showToast(
+            error.message ||
+            'Unable to load note.',
+            'error'
+        );
+    }
+}
+
+
+async function loadSharedNote(token) {
+    try {
+        const data =
+            await API.getSharedNote(token);
+
+        if (!data.note) {
+            throw new Error(
+                'This shared note no longer exists.'
+            );
+        }
+
+        setCurrentNote(
+            data.note,
+            data.note.url
+        );
+
+        state.sharedNote = true;
+        state.shareToken = token;
+
+        state.sharePermission =
+            Array.isArray(
+                data.share?.permission
+            )
+                ? data.share.permission
+                : ['r'];
+
+        state.editorMode =
+            state.sharePermission.includes('w')
+                ? 'edit'
+                : 'preview';
+
+        renderEditor();
+    } catch (error) {
+        console.error(
+            'Unable to load shared note:',
+            error
+        );
+
+        renderErrorView(
+            error.message ||
+            'Unable to load shared note.'
+        );
+    }
+}
+
+
+function renderErrorView(message) {
+    const root = $('viewContainer');
+
+    if (!root) {
+        return;
+    }
+
+    root.innerHTML = `
+        <div class="error-view">
+            <h1>Something went wrong</h1>
+            <p>${escapeHtml(message)}</p>
+
+            <button
+                class="primary-btn"
+                data-action="new-note"
+                type="button"
+            >
+                Create a new note
+            </button>
+        </div>
+    `;
+}
+
+
+async function loadCurrentRoute() {
+    const shareToken =
+        getShareTokenFromPath();
+
+    if (shareToken) {
+        await loadSharedNote(
+            shareToken
+        );
+
+        return;
+    }
+
+    const noteUrl =
+        getCurrentPathUrl();
+
+    if (noteUrl) {
+        state.currentUrl = noteUrl;
+
+        await loadNormalNote(
+            noteUrl
+        );
+
+        return;
+    }
+
+    if (
+        window.location.pathname ===
+        '/home/'
+    ) {
+        renderDashboard();
+        return;
+    }
+
+    createNewNote();
+}
+
+
+/* ==========================================================================
+   Dashboard
+   ========================================================================== */
+
+function renderDashboard() {
+    const root = $('viewContainer');
+
+    if (!root) {
+        return;
+    }
+
+    const totalNotes =
+        state.notes.length;
+
+    root.innerHTML = `
+        <section class="dashboard-view">
+
+            <div class="dashboard-header">
+                <h1>Workspace</h1>
+                <p>
+                    Your notes, all in one place.
+                </p>
+            </div>
+
+            <div class="dashboard-stats">
+
+                <div class="stat-card">
+                    <span class="stat-label">
+                        Notes
+                    </span>
+
+                    <strong>
+                        ${totalNotes}
+                    </strong>
+                </div>
+
+            </div>
+
+            <button
+                class="primary-btn"
+                data-action="new-note"
+                type="button"
+            >
+                ＋ New note
+            </button>
+
+        </section>
+    `;
+}
+
+
+/* ==========================================================================
+   Account button
+   ========================================================================== */
+
+function renderAccountButton() {
+    const button = $('authBtn');
+
+    if (!button) {
+        return;
+    }
+
+    if (state.guest || !state.user) {
+        button.textContent = 'G';
+        button.title = 'Sign in';
+        return;
+    }
+
+    const name =
+        state.user.username ||
+        state.user.name ||
+        state.user.email ||
+        'U';
+
+    button.textContent =
+        name.charAt(0).toUpperCase();
+
+    button.title =
+        state.user.email ||
+        'Account';
+}
+
+
+/* ==========================================================================
+   Event handling
+   ========================================================================== */
+
+document.addEventListener(
+    'input',
+    event => {
+        if (
+            event.target.id ===
+            'noteContent'
+        ) {
+            if (
+                state.sharedNote &&
+                state.sharePermission &&
+                !state.sharePermission.includes('w')
+            ) {
+                return;
+            }
+
+            if (!state.currentNote) {
+                return;
+            }
+
+            const previousLength =
+                state.currentNote.content.length;
+
+            const value =
+                event.target.value;
+
+            state.currentNote.content =
+                value;
+
+            const amount =
+                calculateChangeAmount(
+                    event,
+                    previousLength,
+                    value.length
+                );
+
+            registerChange(amount);
+
+            updateEditorStats();
+
+            return;
+        }
+
+
+        if (
+            event.target.id ===
+            'noteTitle'
+        ) {
+            if (
+                state.sharedNote &&
+                state.sharePermission &&
+                !state.sharePermission.includes('w')
+            ) {
+                return;
+            }
+
+            if (!state.currentNote) {
+                return;
+            }
+
+            updateTitle(
+                event.target.value
+            );
+        }
+
+
+        if (
+            event.target.id ===
+            'searchInput'
+        ) {
+            state.search =
+                event.target.value;
+
+            renderSidebar();
+        }
+    }
+);
+
+
+document.addEventListener(
+    'click',
+    async event => {
+        const target =
+            event.target.closest(
+                '[data-action], [data-note-url], [data-tag]'
+            );
+
+        if (!target) {
+            return;
+        }
+
+
+        /* Sidebar note ----------------------------------------------- */
+
+        if (target.dataset.noteUrl) {
+            navigateToNote(
+                target.dataset.noteUrl
+            );
+
+            return;
+        }
+
+
+        /* Tag -------------------------------------------------------- */
+
+        if (target.dataset.tag) {
+            state.activeTag =
+                state.activeTag ===
+                target.dataset.tag
+                    ? null
+                    : target.dataset.tag;
+
+            renderSidebar();
+
+            return;
+        }
+
+
+        const action =
+            target.dataset.action;
+
+
+        /* General ---------------------------------------------------- */
+
+        if (action === 'new-note') {
+            createNewNote();
+            return;
+        }
+
+
+        if (action === 'close-modal') {
+            closeModal();
+            return;
+        }
+
+
+        if (action === 'toggle-theme') {
+            applyTheme(
+                state.theme === 'dark'
+                    ? 'light'
+                    : 'dark'
+            );
+
+            if (
+                $('viewContainer') &&
+                window.location.pathname ===
+                '/home/'
+            ) {
+                renderSettings();
+            }
+
+            return;
+        }
+
+
+        /* Editor ----------------------------------------------------- */
+
+        if (action === 'toggle-pin') {
+            togglePin();
+            return;
+        }
+
+
+        if (action === 'increase-font') {
+            increaseFontSize();
+            return;
+        }
+
+
+        if (action === 'decrease-font') {
+            decreaseFontSize();
+            return;
+        }
+
+
+        if (action === 'edit-mode') {
+            setEditorMode('edit');
+            return;
+        }
+
+
+        if (action === 'preview-mode') {
+            setEditorMode('preview');
+            return;
+        }
+
+
+        if (action === 'export') {
+            exportNote();
+            return;
+        }
+
+
+        if (action === 'delete-note') {
+            await deleteCurrentNote();
+            return;
+        }
+
+
+        /* Sharing ---------------------------------------------------- */
+
+        if (action === 'share') {
+            showShareModal();
+            return;
+        }
+
+
+        if (action === 'create-share') {
+            await createShare();
+            return;
+        }
+
+
+        if (action === 'copy-share') {
+            await copyShareLink();
+            return;
+        }
+
+
+        /* Authentication --------------------------------------------- */
+
+        if (action === 'open-auth') {
+            renderAuthModal();
+            return;
+        }
+
+
+        if (action === 'auth-login-tab') {
+            showLoginTab();
+            return;
+        }
+
+
+        if (action === 'auth-register-tab') {
+            showRegisterTab();
+            return;
+        }
+
+
+        if (action === 'logout') {
+            await handleLogout();
+            return;
+        }
+    }
+);
+
+
+document.addEventListener(
+    'submit',
+    async event => {
+        if (
+            event.target.id ===
+            'loginForm'
+        ) {
+            await handleLogin(event);
+            return;
+        }
+
+        if (
+            event.target.id ===
+            'registerForm'
+        ) {
+            await handleRegister(event);
+            return;
+        }
+    }
+);
+
+
+/* ==========================================================================
+   Keyboard shortcuts
+   ========================================================================== */
+
+document.addEventListener(
+    'keydown',
+    event => {
+        const modifier =
+            event.ctrlKey ||
+            event.metaKey;
+
+        if (
+            modifier &&
+            event.key.toLowerCase() === 'k'
+        ) {
+            event.preventDefault();
+
+            $('searchInput')?.focus();
+
+            return;
+        }
+
+
+        if (
+            event.key === 'Escape'
+        ) {
+            closeModal();
+        }
+
+
+        if (
+            modifier &&
+            event.key === 's'
+        ) {
+            if (
+                state.currentNote &&
+                state.editorMode === 'edit'
+            ) {
+                event.preventDefault();
+
+                saveCurrentNote();
+            }
+        }
+    }
+);
+
+
+/* ==========================================================================
+   Top-level buttons
+   ========================================================================== */
+
+function bindStaticButtons() {
+    $('newNoteBtn')?.addEventListener(
+        'click',
+        createNewNote
+    );
+
+    $('themeToggle')?.addEventListener(
+        'click',
+        () => {
+            applyTheme(
+                state.theme === 'dark'
+                    ? 'light'
+                    : 'dark'
+            );
+
+            renderCurrentEditor();
+        }
+    );
+
+    $('authBtn')?.addEventListener(
+        'click',
+        () => {
+            if (state.guest) {
+                renderAuthModal();
+            } else {
+                renderSettings();
+            }
+        }
+    );
+
+    $('sidebarSettingsBtn')?.addEventListener(
+        'click',
+        () => {
+            renderSettings();
+        }
+    );
+
+    $('guestSignInBtn')?.addEventListener(
+        'click',
+        () => {
+            renderAuthModal();
+        }
+    );
+
+    $('sidebarToggle')?.addEventListener(
+        'click',
+        () => {
+            state.sidebarOpen =
+                !state.sidebarOpen;
+
+            $('sidebar')?.classList.toggle(
+                'collapsed',
+                !state.sidebarOpen
+            );
+        }
+    );
+}
+
+
+/* ==========================================================================
+   Initialization
+   ========================================================================== */
+
+async function initialize() {
+    loadPreferences();
+
+    bindStaticButtons();
+
+    try {
+        const auth =
+            await API.getCurrentUser();
+
+        state.user =
+            auth.user || null;
+
+        state.guest =
+            Boolean(auth.guest);
+
+        renderAccountMini();
+        renderAccountButton();
+
+        await refreshSidebar();
+
+        await loadCurrentRoute();
+    } catch (error) {
+        console.error(
+            'Application initialization failed:',
+            error
+        );
+
+        state.user = null;
+        state.guest = true;
+
+        renderAccountMini();
+        renderAccountButton();
+
+        showToast(
+            error.message ||
+            'Unable to initialize NoteRoid.',
+            'error'
+        );
+
+        await loadCurrentRoute();
+    }
+}
+
+
+initialize();

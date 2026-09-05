@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="NoteRoid - a modern workspace and note-taking application">
+    <title>NoteRoid</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+
+</head>
+<body>
+    <div id="app" class="app-shell">
+        <aside id="sidebar" class="sidebar">
+            <div class="brand">
+                <div class="brand-mark">N</div>
+                <div class="brand-name">NoteRoid</div>
+            </div>
+
+            <div class="sidebar-actions">
+                <button id="newNoteBtn" class="primary-btn full-btn">＋ New note</button>
+            </div>
+
+            <div class="search-box">
+                <span>⌕</span>
+                <input id="searchInput" type="search" placeholder="Search notes..." aria-label="Search notes">
+                <kbd>Ctrl K</kbd>
+            </div>
+
+            <div id="tagFilters" class="tag-filters"></div>
+
+            <div id="sidebarContent" class="notes-sidebar"></div>
+
+            <div id="guestUpsell" class="guest-upsell hidden">
+                <strong>Save your notes</strong>
+                <p>Sign in to keep your notes across sessions.</p>
+                <button id="guestSignInBtn" class="secondary-btn">Sign in</button>
+            </div>
+
+            <div class="sidebar-footer">
+                <button id="sidebarSettingsBtn" class="sidebar-link">⚙ <span>Settings</span></button>
+                <div id="accountMini" class="account-mini"></div>
+            </div>
+        </aside>
+
+        <main class="main-area">
+            <header class="topbar">
+                <button id="sidebarToggle" class="icon-btn" title="Toggle sidebar">☰</button>
+                <div id="breadcrumb" class="breadcrumb">Workspace / Editor</div>
+                <div class="topbar-actions">
+                    <button id="themeToggle" class="icon-btn" title="Toggle theme">☾</button>
+                    <button id="authBtn" class="avatar-btn" title="Account">G</button>
+                </div>
+            </header>
+
+            <div id="viewContainer" class="view-container"></div>
+        </main>
+    </div>
+
+    <div id="modalRoot" class="modal-root"></div>
+    <div id="toastRoot" class="toast-root"></div>
+
+    <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>

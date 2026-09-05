@@ -1,0 +1,28 @@
+[project]
+name = "your-project-name"
+version = "0.1.0"
+description = "Your project description"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = []
+
+[tool.ruff]
+target-version = "py313"
+line-length = 90
+
+[tool.ruff.lint]
+select = [
+#     "E",      # pycodestyle
+    "F",      # Pyflakes
+#     "I",      # isort
+    "UP",     # pyupgrade
+    "B",      # flake8-bugbear
+]
+
+[tool.ruff.format]
+quote-style = "single"
+
+[tool.pyright]
+typeCheckingMode = "basic"
+autoImportCompletions = true
+useLibraryCodeForTypes = true

@@ -1,0 +1,11 @@
+For databases:
+Your first job is to connect a database. To do that You need to have database already downloaded and configured in your system (pc).
+1. To download and install from mongodb's official site:
+
+2. Then to start mongoDB, you do:    `sudo systemctl start mongod`
+You can         i.  check `status`,
+                ii. `enable` or `disable` mongodb,
+                iii. `stop` mongodb after your job is done
+3. Mongodb normally listens on: `mongodb://localhost:27017`
+
+We are using pymongo module to use mongodb with python.
